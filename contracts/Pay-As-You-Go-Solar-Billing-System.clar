@@ -4,6 +4,13 @@
 (define-constant ERR-REFUND-EXPIRED (err u403))
 (define-constant ERR-INVALID-AMOUNT (err u400))
 
+(define-constant ERR-TIER-NOT-FOUND (err u405))
+
+(define-data-var tier-low-threshold uint u1000000)
+(define-data-var tier-medium-threshold uint u5000000)
+(define-data-var tier-low-discount uint u10)
+(define-data-var tier-medium-discount uint u5)
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var total-meters uint u0)
 
@@ -172,4 +179,77 @@
     total-meters: (var-get total-meters),
     owner: (var-get contract-owner),
     current-block: stacks-block-height
+  })
+
+
+(define-map user-consumption-tier principal {
+  current-tier: (string-ascii 10),
+  discount-percentage: uint,
+  last-updated: uint
+})
+
+(define-read-only (calculate-user-tier (total-consumed uint))
+  (if (<= total-consumed (var-get tier-low-threshold))
+    {tier: "Low", discount: (var-get tier-low-discount)}
+    (if (<= total-consumed (var-get tier-medium-threshold))
+      {tier: "Medium", discount: (var-get tier-medium-discount)}
+      {tier: "High", discount: u0})))
+
+(define-read-only (calculate-discounted-cost (base-cost uint) (discount-pct uint))
+  (let ((discount-amount (/ (* base-cost discount-pct) u100)))
+    (- base-cost discount-amount)))
+
+(define-public (consume-energy-with-tier (energy-units uint))
+  (let (
+    (user-account (unwrap! (map-get? user-accounts tx-sender) ERR-NOT-AUTHORIZED))
+    (meter-id (unwrap! (get meter-id user-account) ERR-METER-NOT-FOUND))
+    (smart-meter (unwrap! (map-get? smart-meters meter-id) ERR-METER-NOT-FOUND))
+    (base-cost (* energy-units (get energy-rate smart-meter)))
+    (tier-info (calculate-user-tier (get total-consumed user-account)))
+    (discount-pct (get discount tier-info))
+    (final-cost (calculate-discounted-cost base-cost discount-pct))
+    (current-block stacks-block-height)
+  )
+    (asserts! (get is-active smart-meter) ERR-NOT-AUTHORIZED)
+    (asserts! (>= (get balance user-account) final-cost) ERR-INSUFFICIENT-FUNDS)
+    (asserts! (> energy-units u0) ERR-INVALID-AMOUNT)
+    
+    (map-set user-accounts tx-sender {
+      balance: (- (get balance user-account) final-cost),
+      total-purchased: (get total-purchased user-account),
+      total-consumed: (+ (get total-consumed user-account) final-cost),
+      meter-id: (get meter-id user-account)
+    })
+    
+    (map-set smart-meters meter-id {
+      owner: (get owner smart-meter),
+      energy-rate: (get energy-rate smart-meter),
+      consumed-today: (+ (get consumed-today smart-meter) energy-units),
+      last-reading: (+ (get last-reading smart-meter) energy-units),
+      is-active: (get is-active smart-meter)
+    })
+    
+    (map-set user-consumption-tier tx-sender {
+      current-tier: (get tier tier-info),
+      discount-percentage: discount-pct,
+      last-updated: current-block
+    })
+    
+    (map-set consumption-receipts {user: tx-sender, timestamp: current-block} {
+      energy-used: energy-units,
+      cost: final-cost,
+      meter-reading: (+ (get last-reading smart-meter) energy-units)
+    })
+    
+    (ok final-cost)))
+
+(define-read-only (get-user-tier (user principal))
+  (map-get? user-consumption-tier user))
+
+(define-read-only (get-tier-thresholds)
+  {
+    low-threshold: (var-get tier-low-threshold),
+    medium-threshold: (var-get tier-medium-threshold),
+    low-discount: (var-get tier-low-discount),
+    medium-discount: (var-get tier-medium-discount)
   })
