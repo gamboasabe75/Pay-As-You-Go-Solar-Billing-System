@@ -6,6 +6,13 @@
 
 (define-constant ERR-TIER-NOT-FOUND (err u405))
 
+
+(define-constant ERR-POOL-INSUFFICIENT (err u406))
+(define-constant ERR-POOL-MINIMUM (err u407))
+
+(define-data-var pool-total-balance uint u0)
+(define-data-var pool-service-fee-pct uint u5)
+
 (define-data-var tier-low-threshold uint u1000000)
 (define-data-var tier-medium-threshold uint u5000000)
 (define-data-var tier-low-discount uint u10)
@@ -253,3 +260,70 @@
     low-discount: (var-get tier-low-discount),
     medium-discount: (var-get tier-medium-discount)
   })
+
+
+(define-map pool-contributions principal {
+  total-contributed: uint,
+  total-withdrawn: uint,
+  last-contribution: uint
+})
+
+(define-map pool-borrowing principal {
+  amount-borrowed: uint,
+  timestamp: uint,
+  repayment-due: uint
+})
+
+(define-public (contribute-to-pool (amount uint))
+  (let (
+    (user-account (unwrap! (map-get? user-accounts tx-sender) ERR-NOT-AUTHORIZED))
+    (current-block stacks-block-height)
+    (contributor (default-to {total-contributed: u0, total-withdrawn: u0, last-contribution: u0}
+                             (map-get? pool-contributions tx-sender)))
+  )
+    (asserts! (>= (get balance user-account) amount) ERR-INSUFFICIENT-FUNDS)
+    (asserts! (> amount u1000) ERR-POOL-MINIMUM)
+    
+    (map-set user-accounts tx-sender (merge user-account {balance: (- (get balance user-account) amount)}))
+    (var-set pool-total-balance (+ (var-get pool-total-balance) amount))
+    
+    (map-set pool-contributions tx-sender {
+      total-contributed: (+ (get total-contributed contributor) amount),
+      total-withdrawn: (get total-withdrawn contributor),
+      last-contribution: current-block
+    })
+    (ok amount)))
+
+(define-public (borrow-from-pool (amount uint))
+  (let (
+    (user-account (unwrap! (map-get? user-accounts tx-sender) ERR-NOT-AUTHORIZED))
+    (current-block stacks-block-height)
+    (service-fee (/ (* amount (var-get pool-service-fee-pct)) u100))
+    (total-required (+ amount service-fee))
+    (repayment-deadline (+ current-block u72))
+  )
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (>= (var-get pool-total-balance) total-required) ERR-POOL-INSUFFICIENT)
+    
+    (var-set pool-total-balance (- (var-get pool-total-balance) amount))
+    
+    (map-set user-accounts tx-sender (merge user-account {balance: (+ (get balance user-account) amount)}))
+    
+    (map-set pool-borrowing tx-sender {
+      amount-borrowed: total-required,
+      timestamp: current-block,
+      repayment-due: repayment-deadline
+    })
+    (ok amount)))
+
+(define-read-only (get-pool-status)
+  {
+    total-balance: (var-get pool-total-balance),
+    service-fee-pct: (var-get pool-service-fee-pct)
+  })
+
+(define-read-only (get-pool-contribution (user principal))
+  (map-get? pool-contributions user))
+
+(define-read-only (get-pool-borrowing (user principal))
+  (map-get? pool-borrowing user))
